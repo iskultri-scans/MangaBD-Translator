@@ -263,6 +263,11 @@ class MangaTranslatorLocal(MangaTranslator):
                 logger.warn(f'Failed to open image: {path}')
                 return False
 
+            # Phase 2: resolve --load-cache / --paste-text (file or directory)
+            # before handing the page to the render-only path.
+            if not self._resolve_cache_paths(dest):
+                return True
+
             # 直接翻译图片，不再需要传递文件名
             ctx = await self.translate(img, config)
             result = ctx.result
@@ -282,6 +287,9 @@ class MangaTranslatorLocal(MangaTranslator):
                 ctx.save_quality = self.save_quality
                 save_result(result, dest, ctx)
                 await self._report_progress('saved', True)
+
+                if self.save_cache:
+                    self.save_manual_cache(path, dest, ctx, self.save_quality)
 
                 if self.save_text or self.save_text_file or self.prep_manual:
                     if self.prep_manual:
@@ -394,6 +402,18 @@ class MangaTranslatorLocal(MangaTranslator):
             total_batches = (len(image_tasks) + base_batch_size - 1) // base_batch_size
             
             logger.info(f'Processing batch {batch_num}/{total_batches} (size: {len(batch)})')
+
+            # Phase 2: resolve --load-cache / --paste-text (file or directory)
+            # before handing the page to the render-only path.  Cache modes force
+            # --batch-size 1, so a batch is exactly one page.  Pages without a
+            # render cache (no detectable text) are skipped.
+            if self.load_cache and not self._resolve_cache_paths(batch[0][3]):
+                for img, _, _, _ in batch:
+                    if hasattr(img, 'close'):
+                        img.close()
+                force_cleanup()
+                i += current_batch_size
+                continue
             
             # 内存状态检查
             memory_percent, available_mb = safe_get_memory_info()
@@ -439,7 +459,10 @@ class MangaTranslatorLocal(MangaTranslator):
                         
                         save_result(ctx.result, output_dest, save_ctx)
                         translated_count += 1
-                        
+
+                        if self.save_cache:
+                            self.save_manual_cache(file_path, output_dest, ctx, self.save_quality)
+
                         # 保存文本文件（如果需要）
                         if self.save_text or self.save_text_file or self.prep_manual:
                             if self.prep_manual:

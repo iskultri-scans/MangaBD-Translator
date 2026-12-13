@@ -3,6 +3,7 @@ import cv2
 import json
 import langcodes
 import os
+import pickle
 import regex as re
 import time
 import torch
@@ -11,10 +12,11 @@ import sys
 import traceback
 import numpy as np
 from PIL import Image
-from typing import Optional, Any, List
+from typing import Optional, Any, List, Tuple
 import py3langid as langid
 
 from .config import Config, Colorizer, Detector, Translator, Renderer, Inpainter
+from . import text_io
 from .utils import (
     BASE_PATH,
     LANGUAGE_ORIENTATION_PRESETS,
@@ -58,7 +60,65 @@ class TranslationInterrupt(Exception):
     Can be raised from within a progress hook to prematurely terminate
     the translation.
     """
-    pass
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 -- zero-API human-in-the-loop copy/paste workflow
+# ---------------------------------------------------------------------------
+
+#: Bumped whenever the pickled payload layout changes.
+RENDER_CACHE_VERSION = 1
+RENDER_CACHE_SUFFIX = '.mtcache.pkl'
+PAYLOAD_SUFFIX = '.manual.txt'
+
+
+def save_render_cache(path: str, ctx: Context, source_name: str = None,
+                      save_quality=None) -> str:
+    """
+    Pickle the minimal payload needed to re-render one page later without
+    re-running detection / OCR / translation / inpainting:
+
+    ``input``, ``img_alpha``, ``img_inpainted``, ``text_regions`` and
+    ``save_quality`` -- exactly what ``_run_text_rendering`` and ``dump_image``
+    read.  Written atomically (``.tmp`` + ``os.replace``).
+    """
+    payload = {
+        'version': RENDER_CACHE_VERSION,
+        'source_name': source_name,
+        'input': ctx.get('input'),
+        'img_alpha': ctx.get('img_alpha'),
+        'img_inpainted': ctx.get('img_inpainted'),
+        'text_regions': list(ctx.get('text_regions') or []),
+        'save_quality': save_quality,
+    }
+    directory = os.path.dirname(os.path.abspath(path))
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    tmp_path = path + '.tmp'
+    with open(tmp_path, 'wb') as handle:
+        pickle.dump(payload, handle, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(tmp_path, path)
+    return path
+
+
+def load_render_cache(path: str) -> dict:
+    """Read back a payload written by :func:`save_render_cache`."""
+    if not path or not os.path.isfile(path):
+        raise FileNotFoundError(f'--load-cache: no such render cache: "{path}"')
+    with open(path, 'rb') as handle:
+        payload = pickle.load(handle)
+    if not isinstance(payload, dict) or payload.get('version') != RENDER_CACHE_VERSION:
+        found = payload.get('version') if isinstance(payload, dict) else type(payload).__name__
+        raise ValueError(
+            f'--load-cache: "{path}" is not a render cache written by this build '
+            f'(expected version {RENDER_CACHE_VERSION}, found {found}).'
+        )
+    if payload.get('img_inpainted') is None:
+        raise ValueError(f'--load-cache: "{path}" contains no inpainted image.')
+    if not payload.get('input'):
+        raise ValueError(f'--load-cache: "{path}" contains no source image.')
+    return payload
+
 
 def load_dictionary(file_path):
     dictionary = []
@@ -305,7 +365,43 @@ class MangaTranslator:
         self.save_text = params.get('save_text', False)
         # Set load_text
         self.load_text = params.get('load_text', False)
-        
+
+        # Phase 2: zero-API human-in-the-loop copy/paste workflow.
+        # --save-cache  = extraction mode (pickle render payload + write the
+        #                 fill-in .manual.txt, skip rendering)
+        # --load-cache  = render-only mode (replay the pickle, skip detection,
+        #                 OCR, textline merging, translation and inpainting)
+        # --paste-text  = the filled-in .manual.txt applied before rendering
+        self.save_cache = params.get('save_cache', False)
+        self.load_cache = params.get('load_cache') or None
+        self.paste_text = params.get('paste_text') or None
+        # Resolved per page by _resolve_cache_paths() when the two paths above
+        # point at a directory instead of a single file.
+        self._load_cache_path = None
+        self._paste_text_path = None
+
+        if self.load_cache and self.load_text:
+            raise ValueError(
+                '--load-cache cannot be combined with --load-text: --load-cache replays a '
+                'saved render payload and never re-detects text, so the --load-text file '
+                'would be ignored.'
+            )
+        if self.paste_text and not self.load_cache:
+            raise ValueError('--paste-text requires --load-cache.')
+        if self.save_cache and (self.load_text or self.load_cache):
+            raise ValueError(
+                '--save-cache is an extraction mode: it cannot be combined with '
+                '--load-text or --load-cache.'
+            )
+        if self.save_cache and self.paste_text:
+            raise ValueError('--paste-text is only used together with --load-cache.')
+        if (self.save_cache or self.load_cache) and self.batch_size > 1:
+            raise ValueError(
+                '--save-cache / --load-cache require --batch-size 1 (the default): the '
+                'batched pipeline produces one context for the whole batch instead of one '
+                'render payload per page.'
+            )
+
         # batch_concurrent 已在初始化时设置并验证
         
 
@@ -400,7 +496,9 @@ class MangaTranslator:
                 logger.debug(f"Exception details: {traceback.format_exc()}")
 
         # preload and download models (not strictly necessary, remove to lazy load)
-        if ( self.models_ttl == 0 ):
+        # --load-cache replays a saved payload and never reaches detection, OCR,
+        # translation or inpainting, so none of those models are needed.
+        if ( self.models_ttl == 0 ) and not self.load_cache:
             logger.info('Loading models')
             if config.upscale.upscale_ratio:
                 await prepare_upscaling(config.upscale.upscaler)
@@ -430,6 +528,12 @@ class MangaTranslator:
         return ctx
 
     async def _translate(self, config: Config, ctx: Context) -> Context:
+        # Phase 2 (--load-cache): render-only short circuit.  Everything from
+        # colorization through inpainting is skipped because the render payload
+        # was already persisted by --save-cache.
+        if self.load_cache:
+            return await self._translate_from_cache(config, ctx)
+
         # Start the background cleanup job once if not already started.
         if self._detector_cleanup_task is None:
             self._detector_cleanup_task = asyncio.create_task(self._detector_cleanup_job())
@@ -599,6 +703,16 @@ class MangaTranslator:
             except Exception as e:
                 logger.error(f"Error saving inpainted.png debug image: {e}")
                 logger.debug(f"Exception details: {traceback.format_exc()}")
+        # Phase 2 (--save-cache): extraction mode.  Persist the render payload
+        # and the fill-in translation file, then stop before rendering so no
+        # font shaping / text layout work is done on text nobody wrote yet.
+        if self.save_cache:
+            await self._report_progress('finished', True)
+            base = ctx.get('img_inpainted')
+            if base is None:
+                base = np.asarray(ctx.input)
+            ctx.result = dump_image(ctx.input, base, ctx.get('img_alpha'))
+            return await self._revert_upscale(config, ctx)
         # -- Rendering
         await self._report_progress('rendering')
 
@@ -621,6 +735,164 @@ class MangaTranslator:
 
         return await self._revert_upscale(config, ctx)
     
+    # ------------------------------------------------------------------
+    # Phase 2: zero-API human-in-the-loop copy/paste workflow
+    # ------------------------------------------------------------------
+
+    def save_manual_cache(self, source_path: str, dest: str, ctx: Context,
+                          save_quality: int = None) -> Optional[Tuple[str, str]]:
+        """
+        ``--save-cache``: persist everything needed to re-render *source_path*
+        later without re-running detection / OCR / translation / inpainting.
+
+        Two files are written next to the output image:
+
+        * ``<dest stem>.mtcache.pkl`` -- the pickled render payload
+        * ``<dest stem>.manual.txt``  -- the fill-in translation payload
+
+        Returns ``(cache_path, payload_path)``, or ``None`` when the page has
+        nothing worth caching (no detected text / no inpainted image).
+        """
+        text_regions = ctx.get('text_regions')
+        if not text_regions:
+            logger.warning(f'Not saving render cache for "{source_path}": no text regions were detected.')
+            return None
+        if ctx.get('img_inpainted') is None:
+            logger.warning(f'Not saving render cache for "{source_path}": inpainting produced no image.')
+            return None
+
+        stem = os.path.splitext(dest)[0]
+        cache_path = stem + RENDER_CACHE_SUFFIX
+        payload_path = stem + PAYLOAD_SUFFIX
+
+        if save_quality is None:
+            save_quality = ctx.get('save_quality')
+
+        save_render_cache(
+            cache_path, ctx,
+            source_name=os.path.basename(source_path),
+            save_quality=save_quality,
+        )
+
+        page_label = os.path.basename(source_path)
+        text_io.write_payload(payload_path, text_io.export_payload(page_label, text_regions))
+
+        logger.info(f'Saved render cache: "{cache_path}"')
+        logger.info(f'Saved manual translation payload: "{payload_path}"')
+        return cache_path, payload_path
+
+    def _resolve_cache_paths(self, dest: str) -> bool:
+        """
+        ``--load-cache`` / ``--paste-text`` may point at a **directory**, in which
+        case the per-page file is derived from the output image name
+        (``<dest stem>.mtcache.pkl`` / ``<dest stem>.manual.txt``).  Called by local
+        mode before every page so a whole folder can be rendered in a single
+        process.
+
+        Because the render pass is usually pointed at a *different* output folder
+        than the extraction pass (``OUTPUT_DIR`` vs ``OUTPUT_DIR/rendered``), the
+        file name is looked up next to ``dest`` **and** inside the directory that
+        was given on the command line.
+
+        Returns ``False`` when the page has to be skipped (directory mode and no
+        render cache exists for it, i.e. the page had no detectable text).
+        """
+        self._load_cache_path = self.load_cache
+        self._paste_text_path = self.paste_text
+
+        if not self.load_cache:
+            return True
+
+        if os.path.isdir(self.load_cache):
+            stem = os.path.splitext(os.path.basename(dest))[0]
+            candidates = [
+                os.path.splitext(dest)[0] + RENDER_CACHE_SUFFIX,
+                os.path.join(self.load_cache, stem + RENDER_CACHE_SUFFIX),
+            ]
+            cache = next((c for c in candidates if os.path.isfile(c)), None)
+            if cache is None:
+                logger.info(f'Skipping "{dest}": no render cache (tried {candidates}).')
+                return False
+            self._load_cache_path = cache
+
+        if self.paste_text and os.path.isdir(self.paste_text):
+            stem = os.path.splitext(os.path.basename(dest))[0]
+            candidates = [
+                os.path.splitext(dest)[0] + PAYLOAD_SUFFIX,
+                os.path.join(self.paste_text, stem + PAYLOAD_SUFFIX),
+            ]
+            payload = next((c for c in candidates if os.path.isfile(c)), None)
+            if payload is not None:
+                self._paste_text_path = payload
+            else:
+                logger.warning(
+                    f'--paste-text: no payload at {candidates}, rendering the cached text as-is.'
+                )
+                self._paste_text_path = None
+
+        return True
+
+    async def _translate_from_cache(self, config: Config, ctx: Context) -> Context:
+        """
+        ``--load-cache``: render-only short circuit.
+
+        Restores the payload written by ``--save-cache``, applies the fill-in
+        translations from ``--paste-text`` and jumps straight to rendering, so
+        colorization, upscaling, detection, OCR, textline merging, translation
+        and inpainting are all skipped.
+        """
+        payload = load_render_cache(self._load_cache_path or self.load_cache)
+
+        ctx.input = payload['input']
+        ctx.img_alpha = payload.get('img_alpha')
+        ctx.img_inpainted = payload['img_inpainted']
+        ctx.text_regions = payload.get('text_regions') or []
+        ctx.upscaled = ctx.input
+        ctx.img_rgb = np.asarray(ctx.input)
+        ctx.save_quality = payload.get('save_quality')
+
+        # Rendering reads target_lang / alignment / direction off every region,
+        # exactly the way the normal translation path sets them.
+        for region in ctx.text_regions:
+            region.target_lang = config.translator.target_lang
+            region._alignment = config.render.alignment
+            region._direction = config.render.direction
+
+        paste_path = self._paste_text_path or self.paste_text
+        if paste_path:
+            parsed = text_io.parse_payload(text_io.read_payload(paste_path))
+            report = text_io.apply_payload(
+                ctx.text_regions,
+                parsed,
+                page_label=payload.get('source_name'),
+                bengali_required=config.translator.target_lang == 'BEN',
+            )
+            logger.info(report.format())
+        elif any(region.translation for region in ctx.text_regions):
+            logger.info(
+                '--load-cache without --paste-text: rendering the translations that were '
+                'already stored in the cache.'
+            )
+        else:
+            logger.warning(
+                '--load-cache without --paste-text and no cached translations: '
+                'the rendered page will contain no text.'
+            )
+
+        await self._report_progress('rendering')
+        try:
+            ctx.img_rendered = await self._run_text_rendering(config, ctx)
+        except Exception:
+            logger.error(f"Error during rendering:\n{traceback.format_exc()}")
+            if not self.ignore_errors:
+                raise
+            ctx.img_rendered = ctx.img_inpainted
+
+        await self._report_progress('finished', True)
+        ctx.result = dump_image(ctx.input, ctx.img_rendered, ctx.img_alpha)
+
+        return await self._revert_upscale(config, ctx)
+
     # If `revert_upscaling` is True, revert to input size
     # Else leave `ctx` as-is
     async def _revert_upscale(self, config: Config, ctx: Context):
@@ -1687,7 +1959,9 @@ class MangaTranslator:
                 logger.debug(f"Exception details: {traceback.format_exc()}")
 
         # preload and download models (not strictly necessary, remove to lazy load)
-        if ( self.models_ttl == 0 ):
+        # --load-cache replays a saved payload and never reaches detection, OCR,
+        # translation or inpainting, so none of those models are needed.
+        if ( self.models_ttl == 0 ) and not self.load_cache:
             logger.info('Loading models')
             if config.upscale.upscale_ratio:
                 await prepare_upscaling(config.upscale.upscaler)

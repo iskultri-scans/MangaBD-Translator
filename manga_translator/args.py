@@ -126,6 +126,20 @@ g_batch.add_argument('--save-text', action='store_true', help='Save extracted te
 g_batch.add_argument('--load-text', action='store_true', help='Load extracted text and translations from a text file.')
 g_batch.add_argument('--save-text-file', default='', type=str, help='Like --save-text but with a specified file path.')
 parser_batch.add_argument('--prep-manual', action='store_true', help='Prepare for manual typesetting by outputting blank, inpainted images, plus copies of the original for reference')
+
+# Phase 2: zero-API human-in-the-loop copy/paste workflow.
+# --save-cache  : extract  (detect + OCR + inpaint -> pickle payload + fill-in .txt, no rendering)
+# --load-cache  : render   (replay payload + paste text -> render only, no detection/OCR/inpainting)
+g_cache = parser_batch.add_mutually_exclusive_group()
+g_cache.add_argument('--save-cache', action='store_true',
+                     help='Extraction mode: after inpainting, save the render payload to "<output>.mtcache.pkl" '
+                          'and a fill-in translation file to "<output>.manual.txt", then skip rendering.')
+g_cache.add_argument('--load-cache', default=None, type=str, metavar='CACHE_PKL',
+                     help='Render-only mode: load a payload written by --save-cache and skip detection, OCR, '
+                          'translation and inpainting entirely.')
+parser_batch.add_argument('--paste-text', default=None, type=str, metavar='TXT_PATH',
+                          help='Fill-in translation file written by --save-cache. Applied on top of --load-cache '
+                               'before rendering; the coverage report is printed.')
 parser_batch.add_argument('--save-quality', default=100, type=int, help='Quality of saved JPEG image, range from 0 to 100 with 100 being best')
 parser_batch.add_argument('--config-file', default=None, type=str, help='path to the config file')
 
